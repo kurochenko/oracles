@@ -1468,10 +1468,9 @@ oracleProperty({
 
 // Which clock a running copy's mutant limit reads (L15: the clock is the
 // copies' run time). A copy is a new test file, so before its first test
-// Vitest loads its modules, and a context's first copy, or the first after a
-// cut replaced the context, transforms them too. That work is the runner's,
-// not the copy's: it grows with the contexts that share the CLI's process, so
-// a clock that counted it would judge a mutant by --contexts and machine load.
+// Vitest loads its modules again. How long that takes varies with --contexts
+// and the machine's load, so a clock that counted it would judge a mutant by
+// them.
 // Why does a copy whose modules took 12 s, and whose first test then kills in
 // 50 ms, still kill under a 10 s limit? Its tests ran for 50 ms. The backstop
 // still bounds the whole copy from its setup, loading included, so a load
@@ -1482,6 +1481,8 @@ const COPY_STATES = [
   `tests past what is left`,
   `a backstop while modules load`,
   `a backstop after tests began`,
+  `both deadlines passed, the backstop first`,
+  `both deadlines passed, the limit first`,
   `a copy that runs on`,
 ]
 const clockArbitrary = fc.record({
@@ -1493,26 +1494,31 @@ const clockArbitrary = fc.record({
   leftMs: fc.constantFrom(0, 1, 4000, 10_000),
 })
 // The model reads the rule, not the watchdog: a copy spends of its mutant's
-// limit only what its tests ran; the limit cuts it once its tests ran past
-// what is left, when that is under its backstop (a backstop under what is
-// left is the backstop's cut, as `copyLimitMs` decides); the backstop cuts
-// it once it ran past the backstop from its setup.
+// limit only what its tests ran. Of the limit and the backstop, the one that
+// has been past for longer cut it; the backstop when both have been past for
+// as long. It says how long each has been past, never when each falls due.
 const clockModel = (h) => {
   const testsRan = h.begun ? h.testsMs : 0
-  const ran = h.loadMs + testsRan
+  const pastLimit = h.begun ? testsRan - h.leftMs : 0
+  const pastBackstop = h.loadMs + testsRan - h.backstopMs
+  const cuts = [
+    { cut: `backstop`, past: pastBackstop },
+    { cut: `out of time`, past: pastLimit },
+  ].filter(({ past }) => past > 0)
+  cuts.sort((x, y) => y.past - x.past)
   return {
     spent: testsRan,
-    cut:
-      h.begun && testsRan > h.leftMs && h.leftMs < h.backstopMs
-        ? `out of time`
-        : ran > h.backstopMs
-          ? `backstop`
-          : `none`,
+    cut: cuts[0]?.cut ?? `none`,
+    both: cuts.length === 2,
   }
 }
 const clockReach = (h) => {
-  const { cut } = clockModel(h)
+  const { cut, both } = clockModel(h)
   const states = []
+  if (both && cut === `backstop`)
+    states.push(`both deadlines passed, the backstop first`)
+  if (both && cut === `out of time`)
+    states.push(`both deadlines passed, the limit first`)
   if (h.loadMs > h.leftMs && cut !== `backstop`)
     states.push(`modules loading past what is left`)
   if (cut === `out of time`) states.push(`tests past what is left`)
@@ -1539,8 +1545,8 @@ oracleProperty({
   id: `oracle-gaps.plan.copy-clock`,
   owns: [`oracle-gaps/plan.mjs#copyClock`],
   law: {
-    statement: `For every running copy, from the start of its setup, the start of its tests (or none yet) and the time now, its backstop, and what is left of its mutant's limit: the copy spends of the limit only the time since its tests began, none while its modules load; the limit cuts it (out of time) once its tests ran past what is left, when what is left is under its backstop; its backstop cuts it once it ran past the backstop since its setup began; otherwise it runs on.`,
-    authority: `L15, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15 and 2026-12-17: every mutant has a 10 s limit, and the clock is the copies' run time; the maintainer's decision of 2026-11-11 that the tests a report names depend on neither --contexts nor worker timing; the end-to-end model (gap-report-model-oracle.mjs), whose copies spend of the limit only their tests' waits.`,
+    statement: `For every running copy, from the start of its setup, the start of its tests (or none yet) and the time now, its backstop, and what is left of its mutant's limit: the copy spends of the limit only the time since its tests began, none while its modules load; its mutant's limit cuts it (out of time) once its tests ran past what is left, and its backstop once it ran past the backstop since its setup began; when both passed, the one that passed first names the cut, the backstop when they passed together; otherwise it runs on.`,
+    authority: `Proposed, awaiting a maintainer's approval. L15, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15 and 2026-12-17, gives every mutant a 10 s limit and clocks its copies' run time; it does not say whether loading a copy's modules is run time, and this law says that it is not. The gap CLI's determinism requirement (gap-report-classify-oracle.property.test.mjs) asks that the same project and code give the same report on any machine.`,
     limits: `Times from fixed sets around the 10 s limit and the backstop. When a copy's tests begin is the capture's start-of-tests row (capture-setup.mjs), and which copies share a limit is the check's (check.mjs).`,
   },
   histories: {
@@ -1600,6 +1606,30 @@ oracleProperty({
           leftMs: 10_000,
         }),
       },
+      {
+        name: `both deadlines passed, the backstop first`,
+        enters: [`both deadlines passed, the backstop first`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 9000,
+          begun: true,
+          testsMs: 9999,
+          backstopMs: 10_000,
+          leftMs: 4000,
+        }),
+      },
+      {
+        name: `both deadlines passed, the limit first`,
+        enters: [`both deadlines passed, the limit first`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 50,
+          begun: true,
+          testsMs: 12_000,
+          backstopMs: 10_000,
+          leftMs: 4000,
+        }),
+      },
     ],
   },
   model: clockModel,
@@ -1631,6 +1661,16 @@ oracleProperty({
       // A copy cut while its modules load, by the limit.
       name: `a load cut by the limit`,
       history: { constructed: `modules loading past what is left` },
+      law: CLOCKED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `cut` ? { ...row, value: `out of time` } : row,
+        ),
+    },
+    {
+      // The cut named by the shorter allowance, not by the first deadline.
+      name: `the later deadline named`,
+      history: { constructed: `both deadlines passed, the backstop first` },
       law: CLOCKED,
       corrupt: (trace) =>
         trace.map((row) =>

@@ -54,7 +54,9 @@ no mutant active shrinks as before.
 
 ## Time limits
 
-Each mutant has 10 s of its copies' run time. A mutant whose copies spend it
+Each mutant has 10 s of its copies' run time. A copy's run time starts when its
+tests begin: the time that its modules take to load does not count, and only the
+backstop below bounds it. A mutant whose copies spend it
 without a kill is a gap (`timeout`, cause `out of time`). Its directive tells
 how many of its reaching tests ran, and names the first test of the copy that
 the limit stopped. In `summary.md`, the gap also gives the `oracle-replay`
