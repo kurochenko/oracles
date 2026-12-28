@@ -40,7 +40,7 @@ import { differs, oracleProperty, pass } from '../src/index.js'
 import { completedKeys, cutProgress } from './plan.mjs'
 
 const LAW = 'completed reaching tests'
-const SIGNALS = ['started', 'closed', 'idle', 'spin', 'early']
+const SIGNALS = ['started', 'began', 'closed', 'idle', 'spin', 'early']
 const rowArbitrary = fc.record({
   reaches: fc.boolean(),
   selected: fc.boolean(),

@@ -373,7 +373,7 @@ export const MUTANT_LIMIT_MS = 10_000
 
 /**
  * Completed test rows of a cut capture, mapped to original test keys.
- * @param {Array<{key: string, background?: boolean, state?: string, started?: boolean, closed?: boolean, idle?: boolean, spin?: boolean, early?: boolean}>} rows
+ * @param {Array<{key: string, background?: boolean, state?: string, started?: boolean, began?: boolean, closed?: boolean, idle?: boolean, spin?: boolean, early?: boolean}>} rows
  * @param {(key: string) => string} keyOf
  */
 export const completedKeys = (rows, keyOf) =>
@@ -383,6 +383,7 @@ export const completedKeys = (rows, keyOf) =>
         !row.background &&
         row.state !== `skip` &&
         !row.started &&
+        !row.began &&
         !row.closed &&
         !row.idle &&
         !row.spin &&
@@ -414,6 +415,28 @@ export const leftOf = (spentMs, limitMs = MUTANT_LIMIT_MS) =>
 
 /** A copy's limit: the smaller of its backstop and what is left. */
 export const copyLimitMs = (backstop, leftMs) => Math.min(backstop, leftMs)
+
+/**
+ * A running copy's clocks at `now`: the cut they make (`out of time`,
+ * `backstop`, or none) and what the copy has spent of its mutant's limit.
+ * `startedAt` is its setup's start and `testsAt` its tests' start, undefined
+ * while its modules load. The limit clocks only its tests (L15), and the
+ * backstop the whole copy. A copy with nothing left is out of time from its
+ * start, so it does not load its modules in vain. The deadline that passed
+ * first names the cut, the backstop when both fall together.
+ */
+export function copyClock({ now, startedAt, testsAt, backstopMs, leftMs }) {
+  const spentMs = testsAt === undefined ? 0 : Math.max(0, now - testsAt)
+  const outAt = leftMs === 0 ? startedAt : (testsAt ?? Infinity) + leftMs
+  const backstopAt = startedAt + backstopMs
+  const cut =
+    now > Math.min(outAt, backstopAt)
+      ? outAt < backstopAt
+        ? `out of time`
+        : `backstop`
+      : undefined
+  return { cut, spentMs }
+}
 
 /**
  * Whether a stored copy is reused under what is left of its mutant's limit

@@ -112,6 +112,7 @@ import {
   callBudget,
   changesNothing,
   completedKeys,
+  copyClock,
   copyLimitMs,
   countedCopies,
   countOnly,
@@ -1405,6 +1406,7 @@ export default async (env) => {
       mutant = null,
       seed = null,
       limitMs,
+      leftMs = Infinity,
       select = null,
       stopOnKill = false,
       ignore = [],
@@ -1437,27 +1439,48 @@ export default async (env) => {
       contextSpecs.get(context).get(file) ?? [],
       false,
     )
-    let timer
     let poller
+    // The line of its first spin row, and when its tests began, by its began
+    // row's own time. The reader keeps a row that is still being written for
+    // the next read (issue #83).
+    let spinLine
+    let testsAt
+    const watchdogCapture = createCaptureReader(capture)
+    const readRows = () => {
+      if (!existsSync(capture)) return
+      for (const line of watchdogCapture.read({ partial: true })) {
+        if (line.includes(`"spin":true`)) spinLine ??= line
+        if (line.includes(`"began":true`)) testsAt ??= JSON.parse(line).at
+      }
+    }
     // A run past its call budget (capture-setup.mjs) is cut off once it has
     // had IDLE_MS to end on its own, as in a batch.
-    const spinRow = () =>
-      existsSync(capture)
-        ? readFileSync(capture, `utf8`)
-            .split(`\n`)
-            .find((line) => line.includes(`"spin":true`))
-        : undefined
     let spunAt
+    // The cut its clocks made: its backstop (`limitMs`) over the run, and
+    // what is left of its mutant's limit over its tests (plan.mjs
+    // `copyClock`).
+    let clockCut
+    const clockOf = (now) =>
+      copyClock({
+        now,
+        startedAt: started,
+        testsAt,
+        backstopMs: limitMs,
+        leftMs,
+      })
     const beat = heartbeat()
     // A run with no time limit (an unmutated one) only beats.
     const result = await Promise.race([
       running,
       new Promise((resolve) => {
-        if (limitMs !== undefined)
-          timer = setTimeout(() => resolve(undefined), limitMs)
         const poll = () => {
           beat(label, file, started)
-          if (limitMs !== undefined && spinRow()) spunAt ??= Date.now()
+          if (limitMs !== undefined) {
+            readRows()
+            if (spinLine) spunAt ??= Date.now()
+            clockCut = clockOf(Date.now()).cut
+            if (clockCut !== undefined) return resolve(undefined)
+          }
           if (spunAt !== undefined && Date.now() - spunAt > IDLE_MS)
             return resolve(undefined)
           poller = setTimeout(poll, 50)
@@ -1465,12 +1488,12 @@ export default async (env) => {
         poller = setTimeout(poll, 50)
       }),
     ])
-    clearTimeout(timer)
     clearTimeout(poller)
     const seconds = (Date.now() - started) / 1000
     // A run that spun fails bounded work as it stands, even one that then
     // ended, and names the test that ran past the budget.
-    const spun = spinRow()
+    readRows()
+    const spun = spinLine
     const spunBy = spun
       ? readFileSync(capture, `utf8`)
           .split(`\n`)
@@ -1502,11 +1525,13 @@ export default async (env) => {
           )
         : []
       rmSync(capture, { force: true })
+      const cause = spun ? `spin` : (clockCut ?? `backstop`)
       return {
         file,
         timedOut: true,
-        seconds,
-        cause: spun ? `spin` : `backstop`,
+        // A cut by the mutant's limit spends what was left (plan.mjs `spentBy`).
+        seconds: cause === `out of time` ? leftMs / 1000 : seconds,
+        cause,
         completed,
         earlyVerdicts,
         ...(spun
@@ -1542,7 +1567,8 @@ export default async (env) => {
         .filter(Boolean)) {
         const row = JSON.parse(line)
         // A closing row marks the end of a file for a batch's watchdog.
-        if (!row.closed && !row.idle && !row.spin) rows.push([row.key, row])
+        if (!row.closed && !row.idle && !row.spin && !row.began)
+          rows.push([row.key, row])
         if (row.closed && row.file === file) closing = row
       }
       rmSync(capture)
@@ -1582,7 +1608,12 @@ export default async (env) => {
     return {
       file,
       timedOut: false,
-      seconds,
+      // A limited run's time is what it spent of its mutant's limit, as a
+      // copy in a batch spends it: its tests' run time.
+      seconds:
+        limitMs === undefined
+          ? seconds
+          : clockOf(closing.at ?? Date.now()).spentMs / 1000,
       // The file's own time: loading and collecting it, and its tests.
       duration: Math.max(
         0,
@@ -1790,11 +1821,28 @@ export default async (env) => {
     const closed = new Set()
     // Each copy's start, as the first poll that reads its start row saw it.
     const startedAt = new Map()
+    // When each copy's tests began, by its began row's own time: its
+    // mutant's limit clocks only what comes after it (plan.mjs `copyClock`).
+    const beganAt = new Map()
     // What was left of each copy's mutant limit when it started (L15,
     // plan.mjs `leftOf`): a mutant's copies share one budget (`budget`),
     // which each copy's run time spends once it closes.
     const leftAt = new Map()
+    // What each closed copy spent of its mutant's limit, in ms. The budget is
+    // charged this, and the copy's unit keeps it as its `seconds`, so a
+    // stored copy spends what it spent when it ran.
+    const spentOf = new Map()
+    const secondsOf = (copy) => (spentOf.get(copy) ?? 0) / 1000
     const budgetOf = (copy) => items[copies.indexOf(copy)]?.budget
+    // A copy's clocks at `now` (plan.mjs `copyClock`).
+    const clockOf = (copy, now) =>
+      copyClock({
+        now,
+        startedAt: startedAt.get(copy),
+        testsAt: beganAt.get(copy),
+        backstopMs: items[copies.indexOf(copy)].limitMs,
+        leftMs: leftAt.get(copy) ?? Infinity,
+      })
     // The copies Vitest reports finished: passed, failed (a load failure too)
     // or skipped. A copy that never started is not in its state yet.
     const vitestDone = () =>
@@ -1817,11 +1865,13 @@ export default async (env) => {
           const budget = budgetOf(row.file)
           leftAt.set(row.file, budget ? leftOf(budget.spentMs) : Infinity)
         }
+        if (row.began && !beganAt.has(row.file)) beganAt.set(row.file, row.at)
         if (row.closed && !closed.has(row.file)) {
           closed.add(row.file)
+          const { spentMs } = clockOf(row.file, row.at)
+          spentOf.set(row.file, spentMs)
           const budget = budgetOf(row.file)
-          if (budget && startedAt.has(row.file))
-            budget.spentMs += Date.now() - startedAt.get(row.file)
+          if (budget) budget.spentMs += spentMs
         }
         if (row.idle) {
           idle.add(row.file)
@@ -1863,7 +1913,8 @@ export default async (env) => {
         )
           return
         // Each running copy is cut by its own state: a spin past the call
-        // budget (a count), no progress (a state), then the backstop (a clock).
+        // budget (a count), no progress (a state), then its clocks: its
+        // mutant's limit, over its tests, and its backstop, over the copy.
         // The lowest-indexed running copy is the one reported.
         if (running.length > 0) {
           current = copies.indexOf(running[0])
@@ -1875,27 +1926,20 @@ export default async (env) => {
         }
         for (const copy of running) {
           const i = copies.indexOf(copy)
-          const since = startedAt.get(copy)
-          if (Date.now() - (spunAt.get(copy) ?? Infinity) > IDLE_MS)
-            cutCause = `spin`
+          const now = Date.now()
+          const clock = clockOf(copy, now)
+          if (now - (spunAt.get(copy) ?? Infinity) > IDLE_MS) cutCause = `spin`
           else if (idle.has(copy)) cutCause = `no progress`
-          else if (
-            Date.now() - since >
-            copyLimitMs(items[i].limitMs, leftAt.get(copy) ?? Infinity)
-          )
-            cutCause =
-              (leftAt.get(copy) ?? Infinity) < items[i].limitMs
-                ? `out of time`
-                : `backstop`
+          else cutCause = clock.cut
           if (cutCause !== undefined) {
             current = i
-            cutMs = Date.now() - since
-            cutLimitMs = copyLimitMs(
-              items[i].limitMs,
-              leftAt.get(copy) ?? Infinity,
-            )
+            cutMs = now - startedAt.get(copy)
+            cutLimitMs =
+              cutCause === `backstop`
+                ? items[i].limitMs
+                : copyLimitMs(items[i].limitMs, leftAt.get(copy) ?? Infinity)
             const budget = budgetOf(copy)
-            if (budget) budget.spentMs += cutMs
+            if (budget) budget.spentMs += clock.spentMs
             return resolve(undefined)
           }
         }
@@ -1911,7 +1955,8 @@ export default async (env) => {
       result = await Promise.race([running, watchdog])
       raced = true
       clearTimeout(timer)
-      const seconds = (Date.now() - started) / 1000
+      // The last copy can close after the last poll: its time counts too.
+      if (result !== undefined) readRows()
       // Each copy's rows, and the copies that skipped their tests because an
       // earlier copy in the batch killed their mutant.
       const skipped = new Set()
@@ -1946,6 +1991,7 @@ export default async (env) => {
               !row.idle &&
               !row.spin &&
               !row.started &&
+              !row.began &&
               !row.early
             )
               rows.get(copy).push(row)
@@ -2015,7 +2061,7 @@ export default async (env) => {
             if (spun.has(copies[i]))
               return spunRun(
                 item.file,
-                seconds,
+                secondsOf(copies[i]),
                 [],
                 closings.get(copies[i]),
                 cutVerdicts(
@@ -2036,7 +2082,7 @@ export default async (env) => {
             return {
               file: item.file,
               timedOut: false,
-              seconds: seconds / items.length,
+              seconds: secondsOf(copies[i]),
               setupErrors: [],
               tests: own
                 .filter((row) => !row.background)
@@ -2089,7 +2135,7 @@ export default async (env) => {
           if (spun.has(copy))
             return spunRun(
               item.file,
-              seconds,
+              secondsOf(copy),
               [],
               closings.get(copy),
               cutVerdicts(cutRows.get(copy), keyFor(copy, item.file)),
@@ -2105,10 +2151,7 @@ export default async (env) => {
           return {
             file: item.file,
             timedOut: false,
-            seconds: Math.max(
-              0,
-              ...modules.map((m) => (m.diagnostic?.().duration ?? 0) / 1000),
-            ),
+            seconds: secondsOf(copy),
             setupErrors: modules.flatMap((m) =>
               (m.errors?.() ?? []).map((error) => error.message),
             ),
@@ -2924,13 +2967,10 @@ export default async (env) => {
         select: r.select,
         stopOnKill: r.stopOnKill,
         ignore: r.ignore,
-        limitMs: copyLimitMs(r.limitMs, left),
+        limitMs: r.limitMs,
+        leftMs: left,
         callBudget: r.callBudget,
       })
-      if (u.timedOut && u.cause === `backstop` && left < r.limitMs) {
-        u.cause = `out of time`
-        u.seconds = left / 1000
-      }
       if (r.budget) r.budget.spentMs += spentBy(u)
       if (u.cause === `spin`) evidence.spin += 1
       if (u.timedOut) await replace(slot)
