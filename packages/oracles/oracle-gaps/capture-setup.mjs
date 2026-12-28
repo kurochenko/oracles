@@ -49,7 +49,15 @@ import {
 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { threadId } from 'node:worker_threads'
-import { afterAll, beforeEach, chai, expect, inject, vi } from 'vitest'
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  chai,
+  expect,
+  inject,
+  vi,
+} from 'vitest'
 import {
   inputHash,
   keepProperties,
@@ -659,11 +667,23 @@ if (!globalThis.__oracleGapsStreams) {
 // A batch's watchdog reads this row to know which copy is running. A copy
 // whose test file fails to load runs no `afterAll` and so writes no closing
 // row; the next copy's start ends its turn.
-if (unit && state.capture)
-  appendFileSync(
-    state.capture,
-    `${JSON.stringify({ file: globalThis.__vitest_worker__?.filepath, started: true, at: realNow() })}\n`,
+// Its began row marks where its modules have loaded and its tests begin: the
+// mutant's limit clocks only what comes after it (plan.mjs `copyClock`). A
+// setup file's `beforeAll` runs before the test file's own.
+if (state.capture) {
+  const file = globalThis.__vitest_worker__?.filepath
+  if (unit)
+    appendFileSync(
+      state.capture,
+      `${JSON.stringify({ file, started: true, at: realNow() })}\n`,
+    )
+  beforeAll(() =>
+    appendFileSync(
+      state.capture,
+      `${JSON.stringify({ file, began: true, at: realNow() })}\n`,
+    ),
   )
+}
 // The seed travels with each run's state, so a worker that a warm context
 // started under an earlier check's seed runs under this run's seed.
 if (`seed` in state) {

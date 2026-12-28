@@ -54,6 +54,7 @@
 import fc from 'fast-check'
 import { differs, oracleProperty, pass } from '../src/index.js'
 import {
+  copyClock,
   copyLimitMs,
   stepOf as productionStep,
   firstPassFiles,
@@ -1460,6 +1461,190 @@ oracleProperty({
       corrupt: (trace) =>
         trace.map((row) =>
           row.checkpoint === `left` ? { ...row, value: -2000 } : row,
+        ),
+    },
+  ],
+})
+
+// Which clock a running copy's mutant limit reads (L15: the clock is the
+// copies' run time). A copy is a new test file, so before its first test
+// Vitest loads its modules, and a context's first copy, or the first after a
+// cut replaced the context, transforms them too. That work is the runner's,
+// not the copy's: it grows with the contexts that share the CLI's process, so
+// a clock that counted it would judge a mutant by --contexts and machine load.
+// Why does a copy whose modules took 12 s, and whose first test then kills in
+// 50 ms, still kill under a 10 s limit? Its tests ran for 50 ms. The backstop
+// still bounds the whole copy from its setup, loading included, so a load
+// that never ends is cut.
+const CLOCKED = `copy clock`
+const COPY_STATES = [
+  `modules loading past what is left`,
+  `tests past what is left`,
+  `a backstop while modules load`,
+  `a backstop after tests began`,
+  `a copy that runs on`,
+]
+const clockArbitrary = fc.record({
+  startedAt: fc.constantFrom(0, 1_798_437_289_071),
+  loadMs: fc.constantFrom(0, 50, 9000, 12_000, 70_000),
+  begun: fc.boolean(),
+  testsMs: fc.constantFrom(0, 1, 4000, 9999, 10_000, 10_001, 12_000),
+  backstopMs: fc.constantFrom(500, 9000, 10_000, 60_000, 3_000_000),
+  leftMs: fc.constantFrom(0, 1, 4000, 10_000),
+})
+// The model reads the rule, not the watchdog: a copy spends of its mutant's
+// limit only what its tests ran; the limit cuts it once its tests ran past
+// what is left, when that is under its backstop (a backstop under what is
+// left is the backstop's cut, as `copyLimitMs` decides); the backstop cuts
+// it once it ran past the backstop from its setup.
+const clockModel = (h) => {
+  const testsRan = h.begun ? h.testsMs : 0
+  const ran = h.loadMs + testsRan
+  return {
+    spent: testsRan,
+    cut:
+      h.begun && testsRan > h.leftMs && h.leftMs < h.backstopMs
+        ? `out of time`
+        : ran > h.backstopMs
+          ? `backstop`
+          : `none`,
+  }
+}
+const clockReach = (h) => {
+  const { cut } = clockModel(h)
+  const states = []
+  if (h.loadMs > h.leftMs && cut !== `backstop`)
+    states.push(`modules loading past what is left`)
+  if (cut === `out of time`) states.push(`tests past what is left`)
+  if (cut === `backstop`)
+    states.push(
+      h.begun
+        ? `a backstop after tests began`
+        : `a backstop while modules load`,
+    )
+  if (cut === `none`) states.push(`a copy that runs on`)
+  return states
+}
+// The clock readings the watchdog has for a history: its setup's start, its
+// tests' start once they began, and the time now.
+const readingsOf = (h) => ({
+  now: h.startedAt + h.loadMs + (h.begun ? h.testsMs : 0),
+  startedAt: h.startedAt,
+  testsAt: h.begun ? h.startedAt + h.loadMs : undefined,
+  backstopMs: h.backstopMs,
+  leftMs: h.leftMs,
+})
+
+oracleProperty({
+  id: `oracle-gaps.plan.copy-clock`,
+  owns: [`oracle-gaps/plan.mjs#copyClock`],
+  law: {
+    statement: `For every running copy, from the start of its setup, the start of its tests (or none yet) and the time now, its backstop, and what is left of its mutant's limit: the copy spends of the limit only the time since its tests began, none while its modules load; the limit cuts it (out of time) once its tests ran past what is left, when what is left is under its backstop; its backstop cuts it once it ran past the backstop since its setup began; otherwise it runs on.`,
+    authority: `L15, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15 and 2026-12-17: every mutant has a 10 s limit, and the clock is the copies' run time; the maintainer's decision of 2026-11-11 that the tests a report names depend on neither --contexts nor worker timing; the end-to-end model (gap-report-model-oracle.mjs), whose copies spend of the limit only their tests' waits.`,
+    limits: `Times from fixed sets around the 10 s limit and the backstop. When a copy's tests begin is the capture's start-of-tests row (capture-setup.mjs), and which copies share a limit is the check's (check.mjs).`,
+  },
+  histories: {
+    arbitrary: clockArbitrary,
+    fixedSeeds: [20261228],
+    runs: 200,
+    states: COPY_STATES,
+    measured: [],
+    constructed: [
+      {
+        // The case the clock decides: 12 s of loading under 4 s left, then
+        // 1 ms of tests.
+        name: `modules loading past what is left`,
+        enters: [`modules loading past what is left`, `a copy that runs on`],
+        build: () => ({
+          startedAt: 1_798_437_289_071,
+          loadMs: 12_000,
+          begun: true,
+          testsMs: 1,
+          backstopMs: 60_000,
+          leftMs: 4000,
+        }),
+      },
+      {
+        name: `tests past what is left`,
+        enters: [`tests past what is left`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 50,
+          begun: true,
+          testsMs: 10_001,
+          backstopMs: 60_000,
+          leftMs: 10_000,
+        }),
+      },
+      {
+        name: `a backstop while modules load`,
+        enters: [`a backstop while modules load`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 70_000,
+          begun: false,
+          testsMs: 0,
+          backstopMs: 60_000,
+          leftMs: 10_000,
+        }),
+      },
+      {
+        name: `a backstop after tests began`,
+        enters: [`a backstop after tests began`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 50,
+          begun: true,
+          testsMs: 4000,
+          backstopMs: 500,
+          leftMs: 10_000,
+        }),
+      },
+    ],
+  },
+  model: clockModel,
+  driver: guarded((h, observe) => {
+    const { cut, spentMs } = copyClock(readingsOf(h))
+    observe(`cut`, cut ?? `none`)
+    observe(`spent`, spentMs)
+    for (const state of clockReach(h)) observe(`reach`, state)
+  }),
+  check: (_h, trace, expected) =>
+    threw(CLOCKED, trace) ??
+    differs(`cut`, CLOCKED, seenOf(trace)(`cut`), expected.cut) ??
+    differs(`spent`, CLOCKED, seenOf(trace)(`spent`), expected.spent) ??
+    pass,
+  calibrations: [
+    {
+      // The limit clocked from the copy's setup: its loading is spent.
+      name: `loading spent`,
+      history: { constructed: `modules loading past what is left` },
+      law: CLOCKED,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `spent`
+            ? { ...row, value: h.loadMs + h.testsMs }
+            : row,
+        ),
+    },
+    {
+      // A copy cut while its modules load, by the limit.
+      name: `a load cut by the limit`,
+      history: { constructed: `modules loading past what is left` },
+      law: CLOCKED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `cut` ? { ...row, value: `out of time` } : row,
+        ),
+    },
+    {
+      // A load that never ends, never cut.
+      name: `no backstop while loading`,
+      history: { constructed: `a backstop while modules load` },
+      law: CLOCKED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `cut` ? { ...row, value: `none` } : row,
         ),
     },
   ],
