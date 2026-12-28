@@ -1617,6 +1617,9 @@ export default async (env) => {
         String(error?.message ?? error),
       ),
       rows,
+      ...(limitMs === undefined
+        ? { transforms: transformsOf(context, modules) }
+        : {}),
       inputs: importsOf(file, modules, closing),
       readAt: closing.readAt,
       own: closing.own,
@@ -1656,6 +1659,31 @@ export default async (env) => {
       own: closing.own,
       childLost: closing.childLost === true,
     }
+  }
+
+  /**
+   * What an unmutated run transformed: its file's Vite environment, and the
+   * ids of the modules that the file and the project's setup files import, as
+   * that environment's module graph names them.
+   */
+  function transformsOf(context, [module]) {
+    const environment = module?.viteEnvironment
+    if (!environment) return undefined
+    const graph = environment.moduleGraph
+    const ids = new Set()
+    const nodes = [
+      ...(graph.getModuleById(module.moduleId)?.importedModules ?? []),
+      ...context
+        .getRootProject()
+        .config.setupFiles.filter((path) => !ownHarness(path))
+        .map((path) => graph.getModuleById(posix(path))),
+    ]
+    for (const node of nodes)
+      if (node?.transformResult && !ids.has(node.id)) {
+        ids.add(node.id)
+        nodes.push(...node.importedModules)
+      }
+    return { environment: environment.name, ids: [...ids] }
   }
 
   /**
@@ -2543,6 +2571,8 @@ export default async (env) => {
     // Each file's imports in its unmutated run. A run that timed out reports
     // none, so it is stored under these: a mutant changes no import.
     const fileInputs = new Map()
+    // What each file's unmutated run transformed (`transformsOf`).
+    const fileTransforms = new Map()
     // The tests whose verdicts cannot stop a run (see `ignoredIn`) are part
     // of a unit's id: they change which tests run.
     // An id is hashed over the stored text, which names the file relative to
@@ -2570,6 +2600,29 @@ export default async (env) => {
       ]
       invalidateChanged(known, context)
       return new Map(known.map((path) => [path, servedHash(path, index)]))
+    }
+    // Transforms, in a context that has not, the modules that the files'
+    // unmutated runs transformed. A context transforms on the main thread,
+    // which every context shares, so a copy that waited for its own
+    // transforms would spend its mutant's limit (L15) on the others' too.
+    // For the same reason it returns once no context transforms any more, and
+    // the contexts that start together have all asked first.
+    // Nothing is evaluated, and a failure is left to the run that imports the
+    // module.
+    let transforming
+    async function transformIn(context, files) {
+      const { environments } = context.getRootProject().vite
+      const requests = [...new Set(files)].flatMap((file) => {
+        const { environment, ids } = fileTransforms.get(file) ?? { ids: [] }
+        const vite = environments[environment]
+        return ids
+          .filter((id) => !vite.moduleGraph.getModuleById(id)?.transformResult)
+          .map((id) => vite.transformRequest(id))
+      })
+      if (requests.length > 0)
+        transforming = Promise.allSettled([transforming, ...requests])
+      await new Promise((resolve) => setImmediate(resolve))
+      for (let seen; seen !== transforming;) await (seen = transforming)
     }
     // Records what a settled run read in its context's ledger, so the next
     // check invalidates any of it that changes, and returns the inputs to
@@ -2678,10 +2731,9 @@ export default async (env) => {
     // loaded beyond them, as a mutated branch can import a module.
     async function batchIn(slot, items) {
       const { context } = slot
-      const started = startIn(
-        context,
-        items.map(({ file }) => file),
-      )
+      const files = items.map(({ file }) => file)
+      const started = startIn(context, files)
+      await transformIn(context, files)
       const batch = await runBatch(
         context,
         options.out,
@@ -2725,9 +2777,12 @@ export default async (env) => {
         evidence.reused += 1
         if (spec.startsWith(`unmutated:`) && valid.unit.inputs)
           fileInputs.set(file, valid.unit.inputs)
+        if (valid.unit.transforms)
+          fileTransforms.set(file, valid.unit.transforms)
         return valid.unit
       }
       const started = startIn(context, [file])
+      if (runOptions.limitMs !== undefined) await transformIn(context, [file])
       const result = await runUnit(context, options.out, file, {
         seed: options.seed ?? null,
         ...runOptions,
@@ -2747,6 +2802,7 @@ export default async (env) => {
         : result.inputs
       if (!result.timedOut && spec.startsWith(`unmutated:`))
         fileInputs.set(file, result.inputs)
+      if (result.transforms) fileTransforms.set(file, result.transforms)
       if (paths) {
         // A run whose child log lost lines is not stored (CR-19).
         const inputs = result.childLost

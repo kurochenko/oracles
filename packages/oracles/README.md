@@ -54,8 +54,9 @@ no mutant active shrinks as before.
 
 ## Time limits
 
-Each mutant has 10 s of its copies' run time. A mutant whose copies spend it
-without a kill is a gap (`timeout`, cause `out of time`). Its directive tells
+Each mutant has 10 s of its copies' run time. A context transforms the modules
+of an oracle file before it runs a mutant's copy of it, so that no mutant's 10 s
+pays for them. A mutant whose copies spend the 10 s without a kill is a gap (`timeout`, cause `out of time`). Its directive tells
 how many of its reaching tests ran, and names the first test of the copy that
 the limit stopped. In `summary.md`, the gap also gives the `oracle-replay`
 command that runs that test with no mutant, so you can time it.
