@@ -421,12 +421,13 @@ export const copyLimitMs = (backstop, leftMs) => Math.min(backstop, leftMs)
  * `backstop`, or none) and what the copy has spent of its mutant's limit.
  * `startedAt` is its setup's start and `testsAt` its tests' start, undefined
  * while its modules load. The limit clocks only its tests (L15), and the
- * backstop the whole copy. The deadline that passed first names the cut, the
- * backstop when both fall together.
+ * backstop the whole copy. A copy with nothing left is out of time from its
+ * start, so it does not load its modules in vain. The deadline that passed
+ * first names the cut, the backstop when both fall together.
  */
 export function copyClock({ now, startedAt, testsAt, backstopMs, leftMs }) {
   const spentMs = testsAt === undefined ? 0 : Math.max(0, now - testsAt)
-  const outAt = testsAt === undefined ? Infinity : testsAt + leftMs
+  const outAt = leftMs === 0 ? startedAt : (testsAt ?? Infinity) + leftMs
   const backstopAt = startedAt + backstopMs
   const cut =
     now > Math.min(outAt, backstopAt)

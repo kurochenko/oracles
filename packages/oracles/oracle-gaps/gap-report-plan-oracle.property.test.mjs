@@ -1483,6 +1483,7 @@ const COPY_STATES = [
   `a backstop after tests began`,
   `both deadlines passed, the backstop first`,
   `both deadlines passed, the limit first`,
+  `nothing left as modules load`,
   `a copy that runs on`,
 ]
 const clockArbitrary = fc.record({
@@ -1491,15 +1492,17 @@ const clockArbitrary = fc.record({
   begun: fc.boolean(),
   testsMs: fc.constantFrom(0, 1, 4000, 9999, 10_000, 10_001, 12_000),
   backstopMs: fc.constantFrom(500, 9000, 10_000, 60_000, 3_000_000),
-  leftMs: fc.constantFrom(0, 1, 4000, 10_000),
+  leftMs: fc.constantFrom(0, 1, 4000, 10_000, Infinity),
 })
 // The model reads the rule, not the watchdog: a copy spends of its mutant's
-// limit only what its tests ran. Of the limit and the backstop, the one that
+// limit only what its tests ran, but one with nothing left to spend is past
+// the limit as soon as it runs. Of the limit and the backstop, the one that
 // has been past for longer cut it; the backstop when both have been past for
 // as long. It says how long each has been past, never when each falls due.
 const clockModel = (h) => {
   const testsRan = h.begun ? h.testsMs : 0
-  const pastLimit = h.begun ? testsRan - h.leftMs : 0
+  const pastLimit =
+    h.leftMs === 0 ? h.loadMs + testsRan : h.begun ? testsRan - h.leftMs : 0
   const pastBackstop = h.loadMs + testsRan - h.backstopMs
   const cuts = [
     { cut: `backstop`, past: pastBackstop },
@@ -1519,9 +1522,11 @@ const clockReach = (h) => {
     states.push(`both deadlines passed, the backstop first`)
   if (both && cut === `out of time`)
     states.push(`both deadlines passed, the limit first`)
-  if (h.loadMs > h.leftMs && cut !== `backstop`)
+  if (h.leftMs === 0 && !h.begun && cut === `out of time`)
+    states.push(`nothing left as modules load`)
+  if (h.leftMs > 0 && h.loadMs > h.leftMs && cut !== `backstop`)
     states.push(`modules loading past what is left`)
-  if (cut === `out of time`) states.push(`tests past what is left`)
+  if (h.begun && cut === `out of time`) states.push(`tests past what is left`)
   if (cut === `backstop`)
     states.push(
       h.begun
@@ -1545,7 +1550,7 @@ oracleProperty({
   id: `oracle-gaps.plan.copy-clock`,
   owns: [`oracle-gaps/plan.mjs#copyClock`],
   law: {
-    statement: `For every running copy, from the start of its setup, the start of its tests (or none yet) and the time now, its backstop, and what is left of its mutant's limit: the copy spends of the limit only the time since its tests began, none while its modules load; its mutant's limit cuts it (out of time) once its tests ran past what is left, and its backstop once it ran past the backstop since its setup began; when both passed, the one that passed first names the cut, the backstop when they passed together; otherwise it runs on.`,
+    statement: `For every running copy, from the start of its setup, the start of its tests (or none yet) and the time now, its backstop, and what is left of its mutant's limit: the copy spends of the limit only the time since its tests began, none while its modules load; its mutant's limit cuts it (out of time) once its tests ran past what is left, or as soon as it runs when nothing is left, and its backstop once it ran past the backstop since its setup began; when both passed, the one that passed first names the cut, the backstop when they passed together; otherwise it runs on.`,
     authority: `Proposed, awaiting a maintainer's approval. L15, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15 and 2026-12-17, gives every mutant a 10 s limit and clocks its copies' run time; it does not say whether loading a copy's modules is run time, and this law says that it is not. The gap CLI's determinism requirement (gap-report-classify-oracle.property.test.mjs) asks that the same project and code give the same report on any machine.`,
     limits: `Times from fixed sets around the 10 s limit and the backstop. When a copy's tests begin is the capture's start-of-tests row (capture-setup.mjs), and which copies share a limit is the check's (check.mjs).`,
   },
@@ -1616,6 +1621,18 @@ oracleProperty({
           testsMs: 9999,
           backstopMs: 10_000,
           leftMs: 4000,
+        }),
+      },
+      {
+        name: `nothing left as modules load`,
+        enters: [`nothing left as modules load`],
+        build: () => ({
+          startedAt: 0,
+          loadMs: 50,
+          begun: false,
+          testsMs: 0,
+          backstopMs: 60_000,
+          leftMs: 0,
         }),
       },
       {
